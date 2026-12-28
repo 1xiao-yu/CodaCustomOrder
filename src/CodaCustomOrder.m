@@ -676,7 +676,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     next.x = MAX(pad, MIN(superview.bounds.size.width - pad, next.x));
     next.y = MAX(64.0, MIN(superview.bounds.size.height - 96.0, next.y));
     btn.center = next;
-    [pan setTranslation:CGPointZero inView:superview];
+    [pan setTranslation:CGPointMake(0, 0) inView:superview];
     if (pan.state == UIGestureRecognizerStateEnded) {
         [[NSUserDefaults standardUserDefaults] setDouble:next.x forKey:kFloatingPosXKey];
         [[NSUserDefaults standardUserDefaults] setDouble:next.y forKey:kFloatingPosYKey];
