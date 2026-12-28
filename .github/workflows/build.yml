@@ -1,0 +1,52 @@
+name: Build CodaCustomOrder
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-dylib:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & SDK info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compile CodaCustomOrder.dylib (arm64, iOS 16.0+)
+        run: |
+          mkdir -p build
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun clang \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -mios-version-min=16.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -Wall \
+            -Wno-unused-function \
+            -framework Foundation \
+            -framework UIKit \
+            -framework QuartzCore \
+            -install_name "@executable_path/Frameworks/CodaCustomOrder.dylib" \
+            -o build/CodaCustomOrder.dylib \
+            src/CodaCustomOrder.m
+
+      - name: Verify built dylib
+        run: |
+          file build/CodaCustomOrder.dylib
+          otool -L build/CodaCustomOrder.dylib
+          codesign --force --sign - build/CodaCustomOrder.dylib
+
+      - name: Upload CodaCustomOrder.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodaCustomOrder-dylib
+          path: build/CodaCustomOrder.dylib
