@@ -257,7 +257,7 @@ CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
     for (NSDictionary *item in positioned) {
         double y = [item[@"y"] doubleValue];
         double w = [item[@"w"] doubleValue];
-        if (y < 110 || y > height - 110 || w < 40) continue;
+        if (y < 90 || y > height - 90 || w < 30) continue;
         NSString *key = [NSString stringWithFormat:@"%@|%.0f", item[@"text"], y];
         if ([seenText containsObject:key]) continue;
         [seenText addObject:key];
@@ -383,31 +383,52 @@ CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
 }
 
 - (void)scanCurrentPage {
-    UIWindow *targetWin = self.presentingViewController.view.window ?: self.view.window;
-    NSArray<NSDictionary<NSString *, NSString *> *> *found = CCO_CaptureVisibleTracks(targetWin, self.navigationController.view ?: self.view);
-    NSUInteger added = 0;
-    NSMutableSet<NSString *> *existing = [NSMutableSet set];
-    for (NSDictionary *t in self.tracks) {
-        [existing addObject:[NSString stringWithFormat:@"%@|%@", t[@"title"] ?: @"", t[@"artist"] ?: @""]];
-    }
-    for (NSDictionary *t in found) {
-        NSString *key = [NSString stringWithFormat:@"%@|%@", t[@"title"] ?: @"", t[@"artist"] ?: @""];
-        if (![existing containsObject:key]) {
-            [self.tracks addObject:[t mutableCopy]];
-            [existing addObject:key];
-            added++;
-        }
-    }
-    [self saveCurrentOrder];
-    [self.tableView reloadData];
-    CCO_Log(@"Scanned page: found %lu, added %lu", (unsigned long)found.count, (unsigned long)added);
-
-    NSString *msg = [NSString stringWithFormat:@"从当前歌单可见区域新增了 %lu 首歌曲（已自动去重）。", (unsigned long)added];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"扫描完成"
-                                                                   message:msg
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    // The editor sheet covers the playlist, and iOS prunes covered content
+    // from the accessibility tree, so dismiss first, scan the uncovered
+    // page, then bring the editor back with the results.
+    UIViewController *presenter = self.presentingViewController;
+    UINavigationController *nav = self.navigationController;
+    if (!presenter || !nav) return;
+    [nav dismissViewControllerAnimated:YES completion:^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIWindow *targetWin = presenter.view.window;
+            NSArray<NSDictionary<NSString *, NSString *> *> *found =
+                CCO_CaptureVisibleTracks(targetWin, nil);
+            NSUInteger added = 0;
+            NSMutableSet<NSString *> *existing = [NSMutableSet set];
+            for (NSDictionary *t in self.tracks) {
+                [existing addObject:[NSString stringWithFormat:@"%@|%@",
+                                     t[@"title"] ?: @"", t[@"artist"] ?: @""]];
+            }
+            for (NSDictionary *t in found) {
+                NSString *key = [NSString stringWithFormat:@"%@|%@",
+                                 t[@"title"] ?: @"", t[@"artist"] ?: @""];
+                if (![existing containsObject:key]) {
+                    [self.tracks addObject:[t mutableCopy]];
+                    [existing addObject:key];
+                    added++;
+                }
+            }
+            [self saveCurrentOrder];
+            [self.tableView reloadData];
+            CCO_Log(@"Scanned page: found %lu, added %lu",
+                    (unsigned long)found.count, (unsigned long)added);
+            [presenter presentViewController:nav animated:YES completion:^{
+                NSString *msg = [NSString stringWithFormat:
+                    @"从当前歌单可见区域新增了 %lu 首歌曲（已自动去重）。",
+                    (unsigned long)added];
+                UIAlertController *alert =
+                    [UIAlertController alertControllerWithTitle:@"扫描完成"
+                                                        message:msg
+                                                 preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                                           style:UIAlertActionStyleDefault
+                                                         handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+            }];
+        });
+    }];
 }
 
 - (void)promptManualAdd {
