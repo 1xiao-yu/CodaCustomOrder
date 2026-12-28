@@ -173,63 +173,123 @@ static void CCO_ProbeSwiftSymbols(void) {
 
 #pragma mark - Visible Label Scanner (Best-effort capture of current playlist rows)
 
-static void CCO_CollectLabels(UIView *view, NSMutableArray<UILabel *> *outLabels) {
-    if (view.hidden || view.alpha < 0.05) return;
+// The editor is presented over the playlist in the same window, so scanning
+// must skip the editor's own view subtree. Coda is SwiftUI: song rows are not
+// UILabels, but they do expose accessibility elements, so collect both.
+
+static BOOL CCO_IsIgnoredText(NSString *txt) {
+    static NSSet *ignoreSet = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ignoreSet = [NSSet setWithArray:@[
+            @"推荐", @"探索", @"音乐库", @"播放", @"排序方式", @"多选歌曲",
+            @"在歌单中搜索", @"歌单流转...", @"完成", @"添加歌曲", @"更多操作",
+            @"扫描当前页面可见歌曲", @"手动添加歌曲", @"取消", @"扫描完成", @"好"
+        ]];
+    });
+    if ([ignoreSet containsObject:txt]) return YES;
+    if ([txt hasPrefix:@"按住右侧把手"]) return YES;
+    if ([txt hasPrefix:@"自定义顺序"]) return YES;
+    if ([txt hasPrefix:@"从当前歌单可见区域"]) return YES;
+    // Duration like 4:11
+    if (txt.length <= 5 && [txt rangeOfString:@":"].location != NSNotFound) return YES;
+    return NO;
+}
+
+static void CCO_CollectLabels(UIView *view, UIView *excludeRoot,
+                              NSMutableArray<NSDictionary *> *out) {
+    if (!view || view == excludeRoot || view.hidden || view.alpha < 0.05) return;
     if ([view isKindOfClass:[UILabel class]]) {
         UILabel *lbl = (UILabel *)view;
-        NSString *txt = [lbl.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (txt.length > 0 && txt.length < 120) {
-            [outLabels addObject:lbl];
+        NSString *txt = [lbl.text stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (txt.length > 0 && txt.length < 120 && !CCO_IsIgnoredText(txt)) {
+            CGRect rect = [lbl convertRect:lbl.bounds toView:nil];
+            [out addObject:@{@"text": txt, @"y": @(rect.origin.y),
+                             @"x": @(rect.origin.x), @"w": @(rect.size.width),
+                             @"fontSize": @(lbl.font.pointSize)}];
         }
     }
     for (UIView *sub in view.subviews) {
-        CCO_CollectLabels(sub, outLabels);
+        CCO_CollectLabels(sub, excludeRoot, out);
     }
 }
 
-static NSArray<NSDictionary<NSString *, NSString *> *> *CCO_CaptureVisibleTracks(UIWindow *window) {
-    if (!window) return @[];
-    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
-    CCO_CollectLabels(window, labels);
-
-    // Filter out system/time/tab words and group pairs by vertical proximity
-    NSSet *ignoreSet = [NSSet setWithArray:@[
-        @"推荐", @"探索", @"音乐库", @"播放", @"排序方式", @"多选歌曲", @"在歌单中搜索", @"歌单流转..."
-    ]];
-
-    NSMutableArray<NSDictionary *> *positioned = [NSMutableArray array];
-    for (UILabel *lbl in labels) {
-        NSString *txt = [lbl.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([ignoreSet containsObject:txt]) continue;
-        if (txt.length <= 5 && [txt rangeOfString:@":"].location != NSNotFound) continue; // duration like 4:11
-
-        CGRect rect = [lbl convertRect:lbl.bounds toView:window];
-        if (rect.origin.y < 120 || rect.origin.y > window.bounds.size.height - 120) continue;
-        if (rect.size.width < 40) continue;
-
-        [positioned addObject:@{
-            @"text": txt,
-            @"y": @(rect.origin.y),
-            @"fontSize": @(lbl.font.pointSize)
-        }];
+static void CCO_CollectAccessibility(UIView *view, UIView *excludeRoot,
+                                     NSMutableArray<NSDictionary *> *out) {
+    if (!view || view == excludeRoot || view.hidden || view.alpha < 0.05) return;
+    NSInteger count = view.accessibilityElementCount;
+    if (count > 0 && count != NSNotFound) {
+        for (NSInteger i = 0; i < count; i++) {
+            id el = [view accessibilityElementAtIndex:i];
+            if (!el || el == excludeRoot) continue;
+            NSString *label = [el accessibilityLabel];
+            if (![label isKindOfClass:[NSString class]]) continue;
+            NSString *txt = [label stringByTrimmingCharactersInSet:
+                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (txt.length == 0 || txt.length >= 160 || CCO_IsIgnoredText(txt)) continue;
+            CGRect frame = [el accessibilityFrame];
+            if (frame.size.width < 40 || frame.size.height < 8) continue;
+            [out addObject:@{@"text": txt, @"y": @(frame.origin.y),
+                             @"x": @(frame.origin.x), @"w": @(frame.size.width),
+                             @"fontSize": @16}];
+            // Nested elements (SwiftUI containers)
+            if ([el isKindOfClass:[UIView class]]) {
+                CCO_CollectAccessibility((UIView *)el, excludeRoot, out);
+            }
+        }
     }
+    for (UIView *sub in view.subviews) {
+        CCO_CollectAccessibility(sub, excludeRoot, out);
+    }
+}
 
-    [positioned sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        return [a[@"y"] compare:b[@"y"]];
+static NSArray<NSDictionary<NSString *, NSString *> *> *
+CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
+    if (!window) return @[];
+    NSMutableArray<NSDictionary *> *positioned = [NSMutableArray array];
+    CCO_CollectLabels(window, excludeRoot, positioned);
+    CCO_CollectAccessibility(window, excludeRoot, positioned);
+
+    CGFloat height = window.bounds.size.height;
+    NSMutableArray<NSDictionary *> *filtered = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenText = [NSMutableSet set];
+    for (NSDictionary *item in positioned) {
+        double y = [item[@"y"] doubleValue];
+        double w = [item[@"w"] doubleValue];
+        if (y < 110 || y > height - 110 || w < 40) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%.0f", item[@"text"], y];
+        if ([seenText containsObject:key]) continue;
+        [seenText addObject:key];
+        [filtered addObject:item];
+    }
+    [filtered sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSComparisonResult byY = [a[@"y"] compare:b[@"y"]];
+        return byY != NSOrderedSame ? byY : [a[@"x"] compare:b[@"x"]];
     }];
 
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    for (NSUInteger i = 0; i < positioned.count; i++) {
-        NSDictionary *cur = positioned[i];
+    for (NSUInteger i = 0; i < filtered.count; i++) {
+        NSDictionary *cur = filtered[i];
         NSString *title = cur[@"text"];
         double y = [cur[@"y"] doubleValue];
         double fs = [cur[@"fontSize"] doubleValue];
         if (fs < 13.5) continue;
 
         NSString *artist = @"";
-        if (i + 1 < positioned.count) {
-            NSDictionary *nxt = positioned[i + 1];
+        // SwiftUI rows often expose "Title, Artist" as one accessibility label.
+        for (NSString *sep in @[@", ", @"，", @" - "]) {
+            NSRange r = [title rangeOfString:sep];
+            if (r.location != NSNotFound && r.location > 0 &&
+                r.location + r.length < title.length) {
+                artist = [title substringFromIndex:r.location + r.length];
+                title = [title substringToIndex:r.location];
+                break;
+            }
+        }
+        if (artist.length == 0 && i + 1 < filtered.count) {
+            NSDictionary *nxt = filtered[i + 1];
             double ny = [nxt[@"y"] doubleValue];
             double nfs = [nxt[@"fontSize"] doubleValue];
             if (ny - y > 10 && ny - y < 34 && nfs <= fs) {
@@ -324,7 +384,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *CCO_CaptureVisibleTracks
 
 - (void)scanCurrentPage {
     UIWindow *targetWin = self.presentingViewController.view.window ?: self.view.window;
-    NSArray<NSDictionary<NSString *, NSString *> *> *found = CCO_CaptureVisibleTracks(targetWin);
+    NSArray<NSDictionary<NSString *, NSString *> *> *found = CCO_CaptureVisibleTracks(targetWin, self.navigationController.view ?: self.view);
     NSUInteger added = 0;
     NSMutableSet<NSString *> *existing = [NSMutableSet set];
     for (NSDictionary *t in self.tracks) {
