@@ -1,0 +1,721 @@
+//
+//  CodaCustomOrder.m
+//  CodaCustomOrder - Companion tweak for official Coda (CodaIOS)
+//
+//  Adds a standalone "自定义排序" (Custom Song Order) manager and floating
+//  entry button / 3-finger long-press trigger, persisting per-playlist song
+//  order locally in NSUserDefaults.
+//
+//  Built for arm64, iOS 16.0+. Compatible alongside CodaTweak.dylib.
+//
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <objc/runtime.h>
+
+static NSString *const kOrderStoreKeyPrefix = @"CodaCustomOrder.v1.playlist.";
+static NSString *const kPlaylistIndexKey    = @"CodaCustomOrder.v1.playlists";
+static NSString *const kFloatingEnabledKey  = @"CodaCustomOrder.v1.floatingEnabled";
+static NSString *const kFloatingPosXKey     = @"CodaCustomOrder.v1.floatingX";
+static NSString *const kFloatingPosYKey     = @"CodaCustomOrder.v1.floatingY";
+static NSString *const kLastPlaylistIDKey   = @"CodaCustomOrder.v1.lastPlaylistID";
+
+static NSMutableArray<NSString *> *gDiagLogs = nil;
+
+static void CCO_Log(NSString *fmt, ...) {
+    if (!gDiagLogs) {
+        gDiagLogs = [NSMutableArray array];
+    }
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss.SSS";
+    NSString *line = [NSString stringWithFormat:@"[%@] %@", [df stringFromDate:[NSDate date]], msg];
+    [gDiagLogs addObject:line];
+    if (gDiagLogs.count > 200) {
+        [gDiagLogs removeObjectAtIndex:0];
+    }
+    NSLog(@"[CodaCustomOrder] %@", msg);
+}
+
+#pragma mark - Host Detection (LiveContainer safe)
+
+static BOOL CCO_IsCodaHost(void) {
+    NSString *execName = [[NSBundle mainBundle] executablePath].lastPathComponent;
+    return [execName isEqualToString:@"CodaIOS"];
+}
+
+static const struct mach_header *CCO_FindCodaImageHeader(uint32_t *outIndex) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        NSString *path = [NSString stringWithUTF8String:name];
+        if ([path.lastPathComponent isEqualToString:@"CodaIOS"]) {
+            if (outIndex) *outIndex = i;
+            return _dyld_get_image_header(i);
+        }
+    }
+    return NULL;
+}
+
+static void CCO_ProbeSwiftSymbols(void) {
+    const char *symbols[] = {
+        "$s8CodaCore15PlaylistContentC10playlistIDSivpWvd",
+        "$s8CodaCore15PlaylistContentC13orderedTracksSayAA5TrackVGvpWvd",
+        "$s8CodaCore15PlaylistContentC7_tracks33_6CAD8E9DFA8CB46F65BF8FF4D32DDD73LL7Combine9PublishedVySayAA5TrackVGGvpWvd",
+        "$s8CodaCore15PlaylistContentC10_sortOrder33_6CAD8E9DFA8CB46F65BF8FF4D32DDD73LL7Combine9PublishedVyAA0C9TrackSortOGvpWvd",
+        "$s8CodaCore17PlaylistTrackSortO6sortedySayAA0D0VGAGF",
+        NULL
+    };
+
+    uint32_t imgIdx = 0;
+    const struct mach_header *hdr = CCO_FindCodaImageHeader(&imgIdx);
+    CCO_Log(@"Host CodaIOS image: %@ (index %u)", hdr ? @"FOUND" : @"NOT FOUND", imgIdx);
+
+    for (int i = 0; symbols[i] != NULL; i++) {
+        void *addr = dlsym(RTLD_DEFAULT, symbols[i]);
+        CCO_Log(@"Symbol %s -> %p", symbols[i], addr);
+    }
+}
+
+#pragma mark - Storage Helpers
+
+@interface CCOOrderStore : NSObject
++ (NSArray<NSString *> *)savedPlaylists;
++ (void)addPlaylistName:(NSString *)name;
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)tracksForPlaylist:(NSString *)playlistName;
++ (void)saveTracks:(NSArray<NSDictionary<NSString *, NSString *> *> *)tracks forPlaylist:(NSString *)playlistName;
++ (void)deletePlaylist:(NSString *)playlistName;
++ (NSString *)exportJSONForPlaylist:(NSString *)playlistName;
++ (BOOL)importJSON:(NSString *)jsonString forPlaylist:(NSString *)playlistName error:(NSError **)error;
+@end
+
+@implementation CCOOrderStore
+
++ (NSString *)keyForPlaylist:(NSString *)name {
+    return [kOrderStoreKeyPrefix stringByAppendingString:name ?: @"默认歌单"];
+}
+
++ (NSArray<NSString *> *)savedPlaylists {
+    NSArray<NSString *> *list = [[NSUserDefaults standardUserDefaults] arrayForKey:kPlaylistIndexKey];
+    if (!list || list.count == 0) {
+        return @[@"默认歌单"];
+    }
+    return list;
+}
+
++ (void)addPlaylistName:(NSString *)name {
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return;
+    NSMutableArray<NSString *> *list = [[self savedPlaylists] mutableCopy];
+    if (![list containsObject:trimmed]) {
+        [list addObject:trimmed];
+        [[NSUserDefaults standardUserDefaults] setObject:list forKey:kPlaylistIndexKey];
+    }
+}
+
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)tracksForPlaylist:(NSString *)playlistName {
+    NSArray *raw = [[NSUserDefaults standardUserDefaults] arrayForKey:[self keyForPlaylist:playlistName]];
+    if (![raw isKindOfClass:[NSArray class]]) return @[];
+    return raw;
+}
+
++ (void)saveTracks:(NSArray<NSDictionary<NSString *, NSString *> *> *)tracks forPlaylist:(NSString *)playlistName {
+    [self addPlaylistName:playlistName];
+    [[NSUserDefaults standardUserDefaults] setObject:tracks forKey:[self keyForPlaylist:playlistName]];
+}
+
++ (void)deletePlaylist:(NSString *)playlistName {
+    NSMutableArray<NSString *> *list = [[self savedPlaylists] mutableCopy];
+    [list removeObject:playlistName];
+    [[NSUserDefaults standardUserDefaults] setObject:list forKey:kPlaylistIndexKey];
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:[self keyForPlaylist:playlistName]];
+}
+
++ (NSString *)exportJSONForPlaylist:(NSString *)playlistName {
+    NSArray *tracks = [self tracksForPlaylist:playlistName];
+    NSDictionary *payload = @{
+        @"playlist": playlistName ?: @"",
+        @"version": @1,
+        @"tracks": tracks
+    };
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:&err];
+    if (!data || err) return @"{}";
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"{}";
+}
+
++ (BOOL)importJSON:(NSString *)jsonString forPlaylist:(NSString *)playlistName error:(NSError **)error {
+    NSData *data = [jsonString dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return NO;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:error];
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSArray *tracks = obj[@"tracks"];
+        if ([tracks isKindOfClass:[NSArray class]]) {
+            [self saveTracks:tracks forPlaylist:playlistName];
+            return YES;
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        [self saveTracks:obj forPlaylist:playlistName];
+        return YES;
+    }
+    return NO;
+}
+
+@end
+
+#pragma mark - Visible Label Scanner (Best-effort capture of current playlist rows)
+
+static void CCO_CollectLabels(UIView *view, NSMutableArray<UILabel *> *outLabels) {
+    if (view.hidden || view.alpha < 0.05) return;
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *lbl = (UILabel *)view;
+        NSString *txt = [lbl.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (txt.length > 0 && txt.length < 120) {
+            [outLabels addObject:lbl];
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        CCO_CollectLabels(sub, outLabels);
+    }
+}
+
+static NSArray<NSDictionary<NSString *, NSString *> *> *CCO_CaptureVisibleTracks(UIWindow *window) {
+    if (!window) return @[];
+    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    CCO_CollectLabels(window, labels);
+
+    // Filter out system/time/tab words and group pairs by vertical proximity
+    NSSet *ignoreSet = [NSSet setWithArray:@[
+        @"推荐", @"探索", @"音乐库", @"播放", @"排序方式", @"多选歌曲", @"在歌单中搜索", @"歌单流转..."
+    ]];
+
+    NSMutableArray<NSDictionary *> *positioned = [NSMutableArray array];
+    for (UILabel *lbl in labels) {
+        NSString *txt = [lbl.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([ignoreSet containsObject:txt]) continue;
+        if (txt.length <= 5 && [txt rangeOfString:@":"].location != NSNotFound) continue; // duration like 4:11
+
+        CGRect rect = [lbl convertRect:lbl.bounds toView:window];
+        if (rect.origin.y < 120 || rect.origin.y > window.bounds.size.height - 120) continue;
+        if (rect.size.width < 40) continue;
+
+        [positioned addObject:@{
+            @"text": txt,
+            @"y": @(rect.origin.y),
+            @"fontSize": @(lbl.font.pointSize)
+        }];
+    }
+
+    [positioned sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"y"] compare:b[@"y"]];
+    }];
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSUInteger i = 0; i < positioned.count; i++) {
+        NSDictionary *cur = positioned[i];
+        NSString *title = cur[@"text"];
+        double y = [cur[@"y"] doubleValue];
+        double fs = [cur[@"fontSize"] doubleValue];
+        if (fs < 13.5) continue;
+
+        NSString *artist = @"";
+        if (i + 1 < positioned.count) {
+            NSDictionary *nxt = positioned[i + 1];
+            double ny = [nxt[@"y"] doubleValue];
+            double nfs = [nxt[@"fontSize"] doubleValue];
+            if (ny - y > 10 && ny - y < 34 && nfs <= fs) {
+                artist = nxt[@"text"];
+                i++;
+            }
+        }
+        NSString *dedupKey = [NSString stringWithFormat:@"%@|%@", title, artist];
+        if (![seen containsObject:dedupKey]) {
+            [seen addObject:dedupKey];
+            [result addObject:@{
+                @"id": [[NSUUID UUID] UUIDString],
+                @"title": title,
+                @"artist": artist
+            }];
+        }
+    }
+    return result;
+}
+
+#pragma mark - Drag-and-Drop Custom Order Editor
+
+@interface CCOEditorViewController : UITableViewController
+@property (nonatomic, copy) NSString *playlistName;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary<NSString *, NSString *> *> *tracks;
+@end
+
+@implementation CCOEditorViewController
+
+- (instancetype)initWithPlaylistName:(NSString *)name {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _playlistName = [name copy] ?: @"默认歌单";
+        _tracks = [NSMutableArray array];
+        for (NSDictionary *d in [CCOOrderStore tracksForPlaylist:_playlistName]) {
+            [_tracks addObject:[d mutableCopy]];
+        }
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = [NSString stringWithFormat:@"自定义顺序 · %@", self.playlistName];
+    self.tableView.editing = YES;
+    self.tableView.allowsSelectionDuringEditing = YES;
+
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"完成"
+                                         style:UIBarButtonItemStyleDone
+                                        target:self
+                                        action:@selector(didTapDone)];
+
+    UIBarButtonItem *addBtn =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                      target:self
+                                                      action:@selector(didTapAddMenu)];
+    UIBarButtonItem *moreBtn =
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(didTapMoreMenu)];
+    self.navigationItem.rightBarButtonItems = @[addBtn, moreBtn];
+}
+
+- (void)saveCurrentOrder {
+    [CCOOrderStore saveTracks:self.tracks forPlaylist:self.playlistName];
+}
+
+- (void)didTapDone {
+    [self saveCurrentOrder];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)didTapAddMenu {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"添加歌曲"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"扫描当前页面可见歌曲"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [self scanCurrentPage];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"手动添加歌曲"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [self promptManualAdd];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)scanCurrentPage {
+    UIWindow *targetWin = self.presentingViewController.view.window ?: self.view.window;
+    NSArray<NSDictionary<NSString *, NSString *> *> *found = CCO_CaptureVisibleTracks(targetWin);
+    NSUInteger added = 0;
+    NSMutableSet<NSString *> *existing = [NSMutableSet set];
+    for (NSDictionary *t in self.tracks) {
+        [existing addObject:[NSString stringWithFormat:@"%@|%@", t[@"title"] ?: @"", t[@"artist"] ?: @""]];
+    }
+    for (NSDictionary *t in found) {
+        NSString *key = [NSString stringWithFormat:@"%@|%@", t[@"title"] ?: @"", t[@"artist"] ?: @""];
+        if (![existing containsObject:key]) {
+            [self.tracks addObject:[t mutableCopy]];
+            [existing addObject:key];
+            added++;
+        }
+    }
+    [self saveCurrentOrder];
+    [self.tableView reloadData];
+    CCO_Log(@"Scanned page: found %lu, added %lu", (unsigned long)found.count, (unsigned long)added);
+
+    NSString *msg = [NSString stringWithFormat:@"从当前歌单可见区域新增了 %lu 首歌曲（已自动去重）。", (unsigned long)added];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"扫描完成"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)promptManualAdd {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"手动添加歌曲"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+        tf.placeholder = @"歌名";
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+        tf.placeholder = @"歌手 - 专辑（可选）";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        NSString *title = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *artist = [alert.textFields[1].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (title.length == 0) return;
+        [self.tracks addObject:[@{
+            @"id": [[NSUUID UUID] UUIDString],
+            @"title": title,
+            @"artist": artist ?: @""
+        } mutableCopy]];
+        [self saveCurrentOrder];
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)didTapMoreMenu {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"更多操作"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"切换 / 新建歌单"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [self promptSwitchPlaylist];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"复制顺序 JSON 到剪贴板"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [self saveCurrentOrder];
+        [UIPasteboard generalPasteboard].string = [CCOOrderStore exportJSONForPlaylist:self.playlistName];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从剪贴板导入 JSON"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        NSString *raw = [UIPasteboard generalPasteboard].string;
+        NSError *err = nil;
+        if (raw && [CCOOrderStore importJSON:raw forPlaylist:self.playlistName error:&err]) {
+            self.tracks = [NSMutableArray array];
+            for (NSDictionary *d in [CCOOrderStore tracksForPlaylist:self.playlistName]) {
+                [self.tracks addObject:[d mutableCopy]];
+            }
+            [self.tableView reloadData];
+        }
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"查看符号诊断日志"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [self showDiagnostics];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清空当前歌单顺序"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        [self.tracks removeAllObjects];
+        [self saveCurrentOrder];
+        [self.tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptSwitchPlaylist {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择或新建歌单"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *name in [CCOOrderStore savedPlaylists]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:name
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction * _Nonnull action) {
+            [self switchToPlaylist:name];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"+ 新建歌单"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"新建歌单"
+                                                                       message:nil
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
+            tf.placeholder = @"输入歌单名称";
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"创建" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            NSString *name = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (name.length > 0) {
+                [CCOOrderStore addPlaylistName:name];
+                [self switchToPlaylist:name];
+            }
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)switchToPlaylist:(NSString *)name {
+    [self saveCurrentOrder];
+    self.playlistName = name;
+    [[NSUserDefaults standardUserDefaults] setObject:name forKey:kLastPlaylistIDKey];
+    self.title = [NSString stringWithFormat:@"自定义顺序 · %@", self.playlistName];
+    self.tracks = [NSMutableArray array];
+    for (NSDictionary *d in [CCOOrderStore tracksForPlaylist:self.playlistName]) {
+        [self.tracks addObject:[d mutableCopy]];
+    }
+    [self.tableView reloadData];
+}
+
+- (void)showDiagnostics {
+    CCO_ProbeSwiftSymbols();
+    NSString *text = [gDiagLogs componentsJoinedByString:@"\n"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"运行时符号诊断"
+                                                                   message:text
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"复制日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [UIPasteboard generalPasteboard].string = text;
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - Table DataSource & Reordering
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)self.tracks.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return [NSString stringWithFormat:@"按住右侧把手拖动排序（共 %lu 首，自动保存）", (unsigned long)self.tracks.count];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cellID = @"CCOCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellID];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellID];
+    }
+    NSDictionary *t = self.tracks[indexPath.row];
+    cell.textLabel.text = [NSString stringWithFormat:@"%ld. %@", (long)(indexPath.row + 1), t[@"title"] ?: @""];
+    cell.detailTextLabel.text = t[@"artist"] ?: @"";
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.showsReorderControl = YES;
+    return cell;
+}
+
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath {
+    return YES;
+}
+
+- (void)tableView:(UITableView *)tableView
+moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
+      toIndexPath:(NSIndexPath *)destinationIndexPath {
+    id obj = self.tracks[sourceIndexPath.row];
+    [self.tracks removeObjectAtIndex:sourceIndexPath.row];
+    [self.tracks insertObject:obj atIndex:destinationIndexPath.row];
+    [self saveCurrentOrder];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [tableView reloadData];
+    });
+}
+
+- (void)tableView:(UITableView *)tableView
+commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (editingStyle == UITableViewCellEditingStyleDelete) {
+        [self.tracks removeObjectAtIndex:indexPath.row];
+        [self saveCurrentOrder];
+        [tableView reloadData];
+    }
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *t = self.tracks[indexPath.row];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:t[@"title"] ?: @"歌曲操作"
+                                                                   message:t[@"artist"] ?: @""
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"置顶" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [self.tracks removeObjectAtIndex:indexPath.row];
+        [self.tracks insertObject:[t mutableCopy] atIndex:0];
+        [self saveCurrentOrder];
+        [tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"置底" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [self.tracks removeObjectAtIndex:indexPath.row];
+        [self.tracks addObject:[t mutableCopy]];
+        [self saveCurrentOrder];
+        [tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - Floating Entry Pill & Gesture Controller
+
+@interface CCOManager : NSObject
+@property (nonatomic, strong) UIButton *floatingButton;
++ (instancetype)shared;
+- (void)installOnActiveWindow;
+- (void)presentEditor;
+@end
+
+@implementation CCOManager
+
++ (instancetype)shared {
+    static CCOManager *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[CCOManager alloc] init];
+    });
+    return inst;
+}
+
+- (UIWindow *)keyWindow {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] &&
+            scene.activationState == UISceneActivationStateForegroundActive) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) {
+                if (w.isKeyWindow) return w;
+            }
+            if (ws.windows.firstObject) return ws.windows.firstObject;
+        }
+    }
+    return nil;
+}
+
+- (UIViewController *)topViewControllerFrom:(UIViewController *)vc {
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+    }
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        return ((UINavigationController *)vc).visibleViewController ?: vc;
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        return ((UITabBarController *)vc).selectedViewController ?: vc;
+    }
+    return vc;
+}
+
+- (void)installOnActiveWindow {
+    UIWindow *win = [self keyWindow];
+    if (!win) return;
+
+    // 3-finger long press gesture (avoids conflicting with CodaTweak's 2-finger long press)
+    BOOL hasGesture = NO;
+    for (UIGestureRecognizer *gr in win.gestureRecognizers) {
+        if ([gr.name isEqualToString:@"CodaCustomOrder.ThreeFinger"]) {
+            hasGesture = YES;
+            break;
+        }
+    }
+    if (!hasGesture) {
+        UILongPressGestureRecognizer *lp =
+            [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleThreeFinger:)];
+        lp.name = @"CodaCustomOrder.ThreeFinger";
+        lp.numberOfTouchesRequired = 3;
+        lp.minimumPressDuration = 0.6;
+        [win addGestureRecognizer:lp];
+    }
+
+    NSNumber *enabled = [[NSUserDefaults standardUserDefaults] objectForKey:kFloatingEnabledKey];
+    if (enabled && !enabled.boolValue) {
+        [self.floatingButton removeFromSuperview];
+        return;
+    }
+
+    if (!self.floatingButton) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.frame = CGRectMake(win.bounds.size.width - 54, 150, 42, 42);
+        btn.layer.cornerRadius = 21.0;
+        btn.layer.shadowColor = [UIColor blackColor].CGColor;
+        btn.layer.shadowOpacity = 0.18;
+        btn.layer.shadowRadius = 6.0;
+        btn.layer.shadowOffset = CGSizeMake(0, 2);
+        btn.backgroundColor = [[UIColor secondarySystemBackgroundColor] colorWithAlphaComponent:0.9];
+        btn.tintColor = [UIColor labelColor];
+
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+        [btn setImage:[UIImage systemImageNamed:@"arrow.up.arrow.down" withConfiguration:cfg] forState:UIControlStateNormal];
+        [btn addTarget:self action:@selector(presentEditor) forControlEvents:UIControlEventTouchUpInside];
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+        [btn addGestureRecognizer:pan];
+
+        self.floatingButton = btn;
+    }
+
+    CGFloat savedX = [[NSUserDefaults standardUserDefaults] doubleForKey:kFloatingPosXKey];
+    CGFloat savedY = [[NSUserDefaults standardUserDefaults] doubleForKey:kFloatingPosYKey];
+    if (savedX > 0 && savedY > 0) {
+        self.floatingButton.center = CGPointMake(savedX, savedY);
+    }
+
+    if (self.floatingButton.superview != win) {
+        [win addSubview:self.floatingButton];
+    }
+    [win bringSubviewToFront:self.floatingButton];
+}
+
+- (void)handleThreeFinger:(UILongPressGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        [self presentEditor];
+    }
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    UIView *btn = pan.view;
+    UIView *superview = btn.superview;
+    if (!superview) return;
+    CGPoint delta = [pan translationInView:superview];
+    CGPoint next = CGPointMake(btn.center.x + delta.x, btn.center.y + delta.y);
+    CGFloat pad = 26.0;
+    next.x = MAX(pad, MIN(superview.bounds.size.width - pad, next.x));
+    next.y = MAX(64.0, MIN(superview.bounds.size.height - 96.0, next.y));
+    btn.center = next;
+    [pan setTranslation:CGPointZero inView:superview];
+    if (pan.state == UIGestureRecognizerStateEnded) {
+        [[NSUserDefaults standardUserDefaults] setDouble:next.x forKey:kFloatingPosXKey];
+        [[NSUserDefaults standardUserDefaults] setDouble:next.y forKey:kFloatingPosYKey];
+    }
+}
+
+- (void)presentEditor {
+    UIWindow *win = [self keyWindow];
+    if (!win || !win.rootViewController) return;
+    UIViewController *top = [self topViewControllerFrom:win.rootViewController];
+    if ([top isKindOfClass:[CCOEditorViewController class]]) return;
+
+    NSString *playlist = [[NSUserDefaults standardUserDefaults] stringForKey:kLastPlaylistIDKey];
+    if (playlist.length == 0) playlist = [CCOOrderStore savedPlaylists].firstObject ?: @"默认歌单";
+
+    CCOEditorViewController *editor = [[CCOEditorViewController alloc] initWithPlaylistName:playlist];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [top presentViewController:nav animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - Entry Constructor
+
+__attribute__((constructor))
+static void CCO_Init(void) {
+    if (!CCO_IsCodaHost()) {
+        return;
+    }
+    CCO_Log(@"Loaded CodaCustomOrder.dylib into CodaIOS");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        CCO_ProbeSwiftSymbols();
+        [[CCOManager shared] installOnActiveWindow];
+    });
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        [[CCOManager shared] installOnActiveWindow];
+    }];
+}
