@@ -38,7 +38,7 @@ static void CCO_Log(NSString *fmt, ...) {
     df.dateFormat = @"HH:mm:ss.SSS";
     NSString *line = [NSString stringWithFormat:@"[%@] %@", [df stringFromDate:[NSDate date]], msg];
     [gDiagLogs addObject:line];
-    if (gDiagLogs.count > 200) {
+    if (gDiagLogs.count > 800) {
         [gDiagLogs removeObjectAtIndex:0];
     }
     NSLog(@"[CodaCustomOrder] %@", msg);
@@ -210,6 +210,8 @@ static void CCO_CollectLabels(UIView *view, UIView *excludeRoot,
             CGRect rect = [lbl convertRect:lbl.bounds toView:nil];
             [out addObject:@{@"text": txt, @"y": @(rect.origin.y),
                              @"x": @(rect.origin.x), @"w": @(rect.size.width),
+                             @"h": @(rect.size.height), @"src": @"label",
+                             @"traits": @(lbl.accessibilityTraits),
                              @"fontSize": @(lbl.font.pointSize)}];
         }
     }
@@ -235,6 +237,8 @@ static void CCO_CollectAccessibility(UIView *view, UIView *excludeRoot,
             if (frame.size.width < 40 || frame.size.height < 8) continue;
             [out addObject:@{@"text": txt, @"y": @(frame.origin.y),
                              @"x": @(frame.origin.x), @"w": @(frame.size.width),
+                             @"h": @(frame.size.height), @"src": @"a11y",
+                             @"traits": @([el accessibilityTraits]),
                              @"fontSize": @16}];
             // Nested elements (SwiftUI containers)
             if ([el isKindOfClass:[UIView class]]) {
@@ -254,6 +258,21 @@ CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
     CCO_CollectLabels(window, excludeRoot, positioned);
     CCO_CollectAccessibility(window, excludeRoot, positioned);
 
+    [positioned sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSComparisonResult byY = [a[@"y"] compare:b[@"y"]];
+        return byY != NSOrderedSame ? byY : [a[@"x"] compare:b[@"x"]];
+    }];
+    CCO_Log(@"Scan raw candidates (%lu), window %.0fx%.0f:",
+            (unsigned long)positioned.count,
+            window.bounds.size.width, window.bounds.size.height);
+    for (NSDictionary *item in positioned) {
+        CCO_Log(@"  [%@] x=%.0f y=%.0f w=%.0f h=%.0f fs=%.0f tr=%llu %@",
+                item[@"src"], [item[@"x"] doubleValue], [item[@"y"] doubleValue],
+                [item[@"w"] doubleValue], [item[@"h"] doubleValue],
+                [item[@"fontSize"] doubleValue],
+                (unsigned long long)[item[@"traits"] unsignedLongLongValue],
+                item[@"text"]);
+    }
     CGFloat height = window.bounds.size.height;
     NSMutableArray<NSDictionary *> *filtered = [NSMutableArray array];
     NSMutableSet<NSString *> *seenText = [NSMutableSet set];
@@ -316,6 +335,34 @@ CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
         }
     }
     return result;
+}
+
+
+static NSString *CCO_ContainerListing(void) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n--- App container files ---\n"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *roots = @[
+        NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"",
+        [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject
+            stringByAppendingPathComponent:@"Application Support"] ?: @"",
+        [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject
+            stringByAppendingPathComponent:@"Preferences"] ?: @""
+    ];
+    for (NSString *root in roots) {
+        if (root.length == 0) continue;
+        [out appendFormat:@"[%@]\n", root.lastPathComponent];
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+        NSUInteger shown = 0;
+        for (NSString *rel in en) {
+            if (en.level > 3 || shown >= 120) { [en skipDescendants]; continue; }
+            NSString *full = [root stringByAppendingPathComponent:rel];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            if ([attrs[NSFileType] isEqualToString:NSFileTypeDirectory]) continue;
+            [out appendFormat:@"%@ (%@ bytes)\n", rel, attrs[NSFileSize] ?: @0];
+            shown++;
+        }
+    }
+    return out;
 }
 
 #pragma mark - Drag-and-Drop Custom Order Editor
@@ -557,7 +604,8 @@ CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
 
 - (void)showDiagnostics {
     CCO_ProbeSwiftSymbols();
-    NSString *text = [gDiagLogs componentsJoinedByString:@"\n"];
+    NSString *text = [[gDiagLogs componentsJoinedByString:@"\n"]
+                       stringByAppendingString:CCO_ContainerListing()];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"运行时符号诊断"
                                                                    message:text
                                                             preferredStyle:UIAlertControllerStyleAlert];
