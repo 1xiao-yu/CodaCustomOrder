@@ -279,7 +279,7 @@ CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
     for (NSDictionary *item in positioned) {
         double y = [item[@"y"] doubleValue];
         double w = [item[@"w"] doubleValue];
-        if (y < 90 || y > height - 90 || w < 30) continue;
+        if (y < 90 || y > height - 150 || w < 30) continue;
         NSString *key = [NSString stringWithFormat:@"%@|%.0f", item[@"text"], y];
         if ([seenText containsObject:key]) continue;
         [seenText addObject:key];
@@ -364,6 +364,199 @@ static NSString *CCO_ContainerListing(void) {
     }
     return out;
 }
+
+
+#pragma mark - Deep diagnostics (data files / images / view tree)
+
+static void CCO_SummarizeJSON(id obj, NSMutableString *out, NSString *indent, int depth) {
+    if (depth > 3) { [out appendFormat:@"%@...\n", indent]; return; }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = obj;
+        for (NSString *key in [[d allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+            id v = d[key];
+            if ([v isKindOfClass:[NSDictionary class]]) {
+                [out appendFormat:@"%@%@: {dict %lu}\n", indent, key, (unsigned long)[v count]];
+                CCO_SummarizeJSON(v, out, [indent stringByAppendingString:@"  "], depth + 1);
+            } else if ([v isKindOfClass:[NSArray class]]) {
+                [out appendFormat:@"%@%@: [array %lu]\n", indent, key, (unsigned long)[v count]];
+                if ([v count] > 0) CCO_SummarizeJSON(v[0], out, [indent stringByAppendingString:@"  "], depth + 1);
+            } else if ([v isKindOfClass:[NSString class]]) {
+                NSString *s = v;
+                if (s.length > 60) s = [[s substringToIndex:60] stringByAppendingString:@"..."];
+                [out appendFormat:@"%@%@: \"%@\"\n", indent, key, s];
+            } else {
+                [out appendFormat:@"%@%@: %@\n", indent, key, v];
+            }
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        [out appendFormat:@"%@[array %lu]\n", indent, (unsigned long)[obj count]];
+        if ([obj count] > 0) CCO_SummarizeJSON(obj[0], out, [indent stringByAppendingString:@"  "], depth + 1);
+    } else {
+        [out appendFormat:@"%@%@\n", indent, obj];
+    }
+}
+
+static NSString *CCO_JSONFileSummary(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return [NSString stringWithFormat:@"[%@] unreadable\n", path.lastPathComponent];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (!obj) return [NSString stringWithFormat:@"[%@] not JSON (%lu bytes)\n",
+                      path.lastPathComponent, (unsigned long)data.length];
+    NSMutableString *out = [NSMutableString stringWithFormat:@"[%@] %lu bytes\n",
+                            path.lastPathComponent, (unsigned long)data.length];
+    CCO_SummarizeJSON(obj, out, @"  ", 0);
+    return out;
+}
+
+// Minimal sqlite3 access via dlopen (no link dependency).
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+typedef int (*CCO_sqlite3_open_v2)(const char *, sqlite3 **, int, const char *);
+typedef int (*CCO_sqlite3_prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+typedef int (*CCO_sqlite3_step)(sqlite3_stmt *);
+typedef int (*CCO_sqlite3_column_count)(sqlite3_stmt *);
+typedef const char *(*CCO_sqlite3_column_name)(sqlite3_stmt *, int);
+typedef const unsigned char *(*CCO_sqlite3_column_text)(sqlite3_stmt *, int);
+typedef int (*CCO_sqlite3_finalize)(sqlite3_stmt *);
+typedef int (*CCO_sqlite3_close)(sqlite3 *);
+
+static NSString *CCO_SQLiteSummary(NSString *path) {
+    NSMutableString *out = [NSMutableString stringWithFormat:@"[sqlite %@]\n", path.lastPathComponent];
+    void *lib = dlopen("/usr/lib/libsqlite3.dylib", RTLD_NOW);
+    if (!lib) { [out appendString:@"  dlopen failed\n"]; return out; }
+    CCO_sqlite3_open_v2 pOpen = (CCO_sqlite3_open_v2)dlsym(lib, "sqlite3_open_v2");
+    CCO_sqlite3_prepare_v2 pPrep = (CCO_sqlite3_prepare_v2)dlsym(lib, "sqlite3_prepare_v2");
+    CCO_sqlite3_step pStep = (CCO_sqlite3_step)dlsym(lib, "sqlite3_step");
+    CCO_sqlite3_column_count pCount = (CCO_sqlite3_column_count)dlsym(lib, "sqlite3_column_count");
+    CCO_sqlite3_column_name pName = (CCO_sqlite3_column_name)dlsym(lib, "sqlite3_column_name");
+    CCO_sqlite3_column_text pText = (CCO_sqlite3_column_text)dlsym(lib, "sqlite3_column_text");
+    CCO_sqlite3_finalize pFin = (CCO_sqlite3_finalize)dlsym(lib, "sqlite3_finalize");
+    CCO_sqlite3_close pClose = (CCO_sqlite3_close)dlsym(lib, "sqlite3_close");
+    if (!pOpen || !pPrep || !pStep || !pCount || !pName || !pText || !pFin || !pClose) {
+        [out appendString:@"  symbols missing\n"]; return out;
+    }
+    sqlite3 *db = NULL;
+    if (pOpen(path.fileSystemRepresentation, &db, 1 /*READONLY*/, NULL) != 0 || !db) {
+        [out appendString:@"  open failed\n"]; if (db) pClose(db); return out;
+    }
+    // table list
+    NSMutableArray<NSString *> *tables = [NSMutableArray array];
+    sqlite3_stmt *stmt = NULL;
+    if (pPrep(db, "SELECT name FROM sqlite_master WHERE type='table'", -1, &stmt, NULL) == 0) {
+        while (pStep(stmt) == 100 /*ROW*/) {
+            const unsigned char *t = pText(stmt, 0);
+            if (t) [tables addObject:[NSString stringWithUTF8String:(const char *)t]];
+        }
+        pFin(stmt);
+    }
+    for (NSString *table in tables) {
+        // columns + row count + 2 sample rows
+        NSMutableArray<NSString *> *cols = [NSMutableArray array];
+        NSString *pragma = [NSString stringWithFormat:@"PRAGMA table_info(\"%@\")", table];
+        stmt = NULL;
+        if (pPrep(db, pragma.UTF8String, -1, &stmt, NULL) == 0) {
+            while (pStep(stmt) == 100) {
+                const unsigned char *t = pText(stmt, 1);
+                if (t) [cols addObject:[NSString stringWithUTF8String:(const char *)t]];
+            }
+            pFin(stmt);
+        }
+        long long rowCount = -1;
+        NSString *countSQL = [NSString stringWithFormat:@"SELECT COUNT(*) FROM \"%@\"", table];
+        stmt = NULL;
+        if (pPrep(db, countSQL.UTF8String, -1, &stmt, NULL) == 0) {
+            if (pStep(stmt) == 100) {
+                const unsigned char *t = pText(stmt, 0);
+                if (t) rowCount = atoll((const char *)t);
+            }
+            pFin(stmt);
+        }
+        [out appendFormat:@"  table %@ (%lld rows): %@\n", table, rowCount,
+         [cols componentsJoinedByString:@", "]];
+        NSString *sampleSQL = [NSString stringWithFormat:@"SELECT * FROM \"%@\" LIMIT 2", table];
+        stmt = NULL;
+        if (pPrep(db, sampleSQL.UTF8String, -1, &stmt, NULL) == 0) {
+            int ncols = pCount(stmt);
+            while (pStep(stmt) == 100) {
+                NSMutableArray<NSString *> *vals = [NSMutableArray array];
+                for (int i = 0; i < ncols; i++) {
+                    const char *cn = pName(stmt, i);
+                    const unsigned char *cv = pText(stmt, i);
+                    NSString *v = cv ? [NSString stringWithUTF8String:(const char *)cv] : @"NULL";
+                    if (v.length > 50) v = [[v substringToIndex:50] stringByAppendingString:@"..."];
+                    [vals addObject:[NSString stringWithFormat:@"%s=%@", cn ?: "?", v]];
+                }
+                [out appendFormat:@"    %@\n", [vals componentsJoinedByString:@" | "]];
+            }
+            pFin(stmt);
+        }
+    }
+    pClose(db);
+    return out;
+}
+
+static NSString *CCO_DataFilesSummary(void) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n--- Data files summary ---\n"];
+    NSString *appSupport = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject
+                            stringByAppendingPathComponent:@"Application Support"];
+    NSArray<NSString *> *jsons = @[
+        [appSupport stringByAppendingPathComponent:@"Coda/player-state.json"],
+        [appSupport stringByAppendingPathComponent:@"wow.caicai.coda/playback-history.json"]
+    ];
+    for (NSString *p in jsons) [out appendString:CCO_JSONFileSummary(p)];
+    NSArray<NSString *> *dbs = @[
+        [appSupport stringByAppendingPathComponent:@"wow.caicai.coda/platform-catalog.sqlite"],
+        [appSupport stringByAppendingPathComponent:@"wow.caicai.coda/Offline/library.sqlite"]
+    ];
+    for (NSString *p in dbs) [out appendString:CCO_SQLiteSummary(p)];
+    return out;
+}
+
+static NSString *CCO_LoadedImagesSummary(void) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n--- Loaded app images ---\n"];
+    NSString *bundlePath = [NSBundle mainBundle].bundlePath;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        NSString *path = [NSString stringWithUTF8String:name];
+        if ([path hasPrefix:bundlePath]) {
+            [out appendFormat:@"%@\n", [path substringFromIndex:bundlePath.length]];
+        }
+    }
+    return out;
+}
+
+static void CCO_DumpViewTree(UIView *view, NSMutableString *out, NSString *indent, int depth, int *budget) {
+    if (!view || depth > 8 || *budget <= 0) return;
+    CGRect f = [view convertRect:view.bounds toView:nil];
+    if (f.size.height < 20 && depth > 2) return;
+    (*budget)--;
+    [out appendFormat:@"%@%@ (%.0f,%.0f %.0fx%.0f)%@\n", indent,
+     NSStringFromClass(view.class), f.origin.x, f.origin.y,
+     f.size.width, f.size.height, view.hidden ? @" hidden" : @""];
+    for (UIView *sub in view.subviews) {
+        CCO_DumpViewTree(sub, out, [indent stringByAppendingString:@"  "], depth + 1, budget);
+    }
+}
+
+static NSString *CCO_ViewTreeSummary(void) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n--- View tree ---\n"];
+    UIWindow *window = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) { window = w; break; }
+            }
+        }
+        if (window) break;
+    }
+    if (!window) { [out appendString:@"no key window\n"]; return out; }
+    int budget = 200;
+    CCO_DumpViewTree(window, out, @"", 0, &budget);
+    return out;
+}
+
 
 #pragma mark - Drag-and-Drop Custom Order Editor
 
@@ -604,8 +797,13 @@ static NSString *CCO_ContainerListing(void) {
 
 - (void)showDiagnostics {
     CCO_ProbeSwiftSymbols();
-    NSString *text = [[gDiagLogs componentsJoinedByString:@"\n"]
-                       stringByAppendingString:CCO_ContainerListing()];
+    NSMutableString *full = [NSMutableString stringWithString:
+                             [gDiagLogs componentsJoinedByString:@"\n"]];
+    [full appendString:CCO_ContainerListing()];
+    [full appendString:CCO_DataFilesSummary()];
+    [full appendString:CCO_LoadedImagesSummary()];
+    [full appendString:CCO_ViewTreeSummary()];
+    NSString *text = full;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"运行时符号诊断"
                                                                    message:text
                                                             preferredStyle:UIAlertControllerStyleAlert];
