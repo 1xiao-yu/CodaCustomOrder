@@ -191,6 +191,9 @@ static BOOL CCO_IsIgnoredText(NSString *txt) {
     if ([txt hasPrefix:@"按住右侧把手"]) return YES;
     if ([txt hasPrefix:@"自定义顺序"]) return YES;
     if ([txt hasPrefix:@"从当前歌单可见区域"]) return YES;
+    if ([txt containsString:@"首歌曲"] || [txt containsString:@"首歌"]) return YES;
+    if ([txt isEqualToString:@"随机播放"] || [txt isEqualToString:@"播放全部"] ||
+        [txt isEqualToString:@"歌单流转"] || [txt isEqualToString:@"我喜欢的音乐"]) return YES;
     // Duration like 4:11
     if (txt.length <= 5 && [txt rangeOfString:@":"].location != NSNotFound) return YES;
     return NO;
@@ -268,6 +271,11 @@ CCO_CaptureVisibleTracks(UIWindow *window, UIView *excludeRoot) {
         return byY != NSOrderedSame ? byY : [a[@"x"] compare:b[@"x"]];
     }];
 
+    CCO_Log(@"Scan candidates (%lu):", (unsigned long)filtered.count);
+    for (NSDictionary *item in filtered) {
+        CCO_Log(@"  y=%.0f w=%.0f fs=%.0f %@", [item[@"y"] doubleValue],
+                [item[@"w"] doubleValue], [item[@"fontSize"] doubleValue], item[@"text"]);
+    }
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSUInteger i = 0; i < filtered.count; i++) {
