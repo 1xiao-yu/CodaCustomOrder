@@ -41,3 +41,5 @@ CodaCustomOrder/
 ├── src/CodaCustomOrder.m         # Objective-C 插件源码
 └── README.md
 ```
+
+<!-- rebuild trigger: runner capacity failure on run #3 -->
