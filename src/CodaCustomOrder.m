@@ -584,6 +584,9 @@ static NSString *CCO_ViewTreeSummary(void) {
     self.title = [NSString stringWithFormat:@"自定义顺序 · %@", self.playlistName];
     self.tableView.editing = YES;
     self.tableView.allowsSelectionDuringEditing = YES;
+    self.tableView.rowHeight = 56;
+    self.tableView.estimatedRowHeight = 56;
+    self.tableView.sectionHeaderTopPadding = 0;
 
     self.navigationItem.leftBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"完成"
@@ -609,7 +612,12 @@ static NSString *CCO_ViewTreeSummary(void) {
 
 - (void)didTapDone {
     [self saveCurrentOrder];
-    [self dismissViewControllerAnimated:YES completion:nil];
+    UIViewController *nav = self.navigationController;
+    if (nav.presentingViewController) {
+        [nav dismissViewControllerAnimated:YES completion:nil];
+    } else if (self.presentingViewController) {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
 }
 
 - (void)didTapAddMenu {
@@ -890,7 +898,7 @@ static NSString *CCO_ViewTreeSummary(void) {
     return (NSInteger)self.tracks.count;
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return [NSString stringWithFormat:@"按住右侧把手拖动排序（共 %lu 首，自动保存）", (unsigned long)self.tracks.count];
 }
 
