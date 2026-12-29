@@ -47,6 +47,86 @@ static void CCO_Log(NSString *fmt, ...) {
     NSLog(@"[CodaCustomOrder] %@", msg);
 }
 
+
+#pragma mark - PlayerService instance capture (swift_allocObject rebind)
+
+static __weak id gPlayerService = nil;
+static void *(*gOrigSwiftAllocObject)(void *metadata, size_t size, size_t alignMask) = NULL;
+static void *gPlayerServiceClass = NULL;
+
+static void *CCO_SwiftAllocObject(void *metadata, size_t size, size_t alignMask) {
+    void *obj = gOrigSwiftAllocObject(metadata, size, alignMask);
+    if (metadata == gPlayerServiceClass && obj) {
+        gPlayerService = (__bridge id)obj;
+    }
+    return obj;
+}
+
+// Rebind _swift_allocObject in the CodaIOS image's lazy symbol pointers.
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+static BOOL CCO_RebindSwiftAllocObject(void) {
+    Class cls = NSClassFromString(@"CodaCore.PlayerService");
+    if (!cls) return NO;
+    gPlayerServiceClass = (__bridge void *)cls;
+    uint32_t imgCount = _dyld_image_count();
+    for (uint32_t img = 0; img < imgCount; img++) {
+        const char *name = _dyld_get_image_name(img);
+        if (!name || !strstr(name, "CodaIOS")) continue;
+        const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(img);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(img);
+        const struct load_command *lc = (const struct load_command *)((const uint8_t *)header + sizeof(*header));
+        const struct symtab_command *symtab = NULL;
+        const struct dysymtab_command *dysymtab = NULL;
+        const struct segment_command_64 *linkedit = NULL;
+        for (uint32_t i = 0; i < header->ncmds; i++) {
+            if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
+            else if (lc->cmd == LC_DYSYMTAB) dysymtab = (const struct dysymtab_command *)lc;
+            else if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+            }
+            lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+        }
+        if (!symtab || !dysymtab || !linkedit) return NO;
+        uintptr_t linkeditBase = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+        const struct nlist_64 *syms = (const struct nlist_64 *)(linkeditBase + symtab->symoff);
+        const char *strs = (const char *)(linkeditBase + symtab->stroff);
+        const uint32_t *indirect = (const uint32_t *)(linkeditBase + dysymtab->indirectsymoff);
+        // Walk sections for lazy/non-lazy symbol pointers.
+        lc = (const struct load_command *)((const uint8_t *)header + sizeof(*header));
+        for (uint32_t i = 0; i < header->ncmds; i++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                const struct section_64 *sect = (const struct section_64 *)((const uint8_t *)seg + sizeof(*seg));
+                for (uint32_t j = 0; j < seg->nsects; j++, sect++) {
+                    uint32_t type = sect->flags & SECTION_TYPE;
+                    if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+                    void **ptrs = (void **)((uintptr_t)slide + sect->addr);
+                    uint32_t count = (uint32_t)(sect->size / sizeof(void *));
+                    for (uint32_t k = 0; k < count; k++) {
+                        uint32_t symIdx = indirect[sect->reserved1 + k];
+                        if (symIdx >= symtab->nsyms) continue;
+                        const char *symName = strs + syms[symIdx].n_un.n_strx;
+                        if (strcmp(symName, "_swift_allocObject") == 0) {
+                            gOrigSwiftAllocObject = ptrs[k];
+                            // Make page writable, swap, restore.
+                            vm_address_t page = (vm_address_t)ptrs & ~0x3FFFULL;
+                            vm_protect(mach_task_self(), page, 0x4000, NO,
+                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                            ptrs[k] = (void *)CCO_SwiftAllocObject;
+                            vm_protect(mach_task_self(), page, 0x4000, NO, VM_PROT_READ);
+                            return YES;
+                        }
+                    }
+                }
+            }
+            lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+        }
+    }
+    return NO;
+}
+
 #pragma mark - Host Detection (LiveContainer safe)
 
 static BOOL CCO_IsCodaHost(void) {
@@ -782,48 +862,41 @@ static NSString *CCO_ApplyInMemory(NSArray<NSDictionary *> *custom) {
     [log appendFormat:@"offsets queueOrder=%ld currentIndex=%ld instanceSize=%zu\n",
         offQueueOrder, offCurrent, class_getInstanceSize(cls)];
 
-    vm_address_t *zones = NULL; unsigned int zoneCount = 0;
-    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &zoneCount) != KERN_SUCCESS)
-        return @"malloc_get_all_zones 失败";
-    int candidates = 0;
-    for (unsigned int z = 0; z < zoneCount; z++) {
-        malloc_zone_t *zone = (malloc_zone_t *)zones[z];
-        if (!zone || !zone->introspect || !zone->introspect->enumerator) continue;
-        vm_address_t *ranges = NULL; unsigned int rangeCount = 0;
-        CCO_CollectRanges(zone, &ranges, &rangeCount);
-        for (unsigned int r = 0; r + 1 < rangeCount; r += 2) {
-            vm_address_t addr = ranges[r]; size_t size = (size_t)ranges[r + 1];
-            if (size < class_getInstanceSize(cls) || size > 1024 * 1024) continue;
-            if (*(uintptr_t *)addr != (uintptr_t)cls) continue;
-            candidates++;
-            const uint8_t *obj = (const uint8_t *)addr;
-            uintptr_t w0, w1;
-            memcpy(&w0, obj + offQueueOrder, 8); memcpy(&w1, obj + offQueueOrder + 8, 8);
-            NSString *how = nil;
-            int64_t *els = CCO_IntArrayElements(w0, w1, (int64_t)desired.count, &how);
-            [log appendFormat:@"candidate %d at %p size %zu queueOrder w0=%lx w1=%lx %@\n",
-                candidates, obj, size, (unsigned long)w0, (unsigned long)w1, how ?: @"no-match"];
-            if (!els) continue;
-            // Validated: rewrite queue order in place.
-            for (NSUInteger j = 0; j < desired.count; j++) els[j] = [desired[j] longLongValue];
-            // Remap currentIndex to the position of the old current track.
-            NSUInteger newPos = [desired indexOfObject:@(oldCurrent)];
-            if (newPos != NSNotFound && offCurrent > 0) {
-                uintptr_t c0, c1;
-                memcpy(&c0, obj + offCurrent, 8); memcpy(&c1, obj + offCurrent + 8, 8);
-                [log appendFormat:@"currentIndex words %lx %lx -> newPos %lu\n",
-                    (unsigned long)c0, (unsigned long)c1, (unsigned long)newPos];
-                if ((int64_t)c0 == oldCurrent) { int64_t v = (int64_t)newPos; memcpy((void *)(obj + offCurrent), &v, 8); }
-                else if ((int64_t)c1 == oldCurrent) { int64_t v = (int64_t)newPos; memcpy((void *)(obj + offCurrent + 8), &v, 8); }
-            }
-            if (ranges) free(ranges);
-            [log appendString:@"APPLIED\n"];
-            return [NSString stringWithFormat:@"已按自定义顺序改写播放队列（%lu 首），切到下一首验证。\n\n%@", (unsigned long)desired.count, log];
-        }
-        if (ranges) free(ranges);
+    id player = gPlayerService;
+    [log appendFormat:@"captured player=%p\n", player];
+    if (!player) {
+        return [NSString stringWithFormat:@"还没捕获到播放器实例。完全退出 Coda 重新打开，播放一首后再点完成。\n\n%@", log];
     }
-    [log appendFormat:@"candidates=%d, none validated\n", candidates];
-    return [NSString stringWithFormat:@"没找到可改写的队列（候选 %d 个）。把下面日志复制发我：\n\n%@", candidates, log];
+    const uint8_t *obj = (__bridge const uint8_t *)player;
+    uintptr_t w0, w1;
+    memcpy(&w0, obj + offQueueOrder, 8); memcpy(&w1, obj + offQueueOrder + 8, 8);
+    NSString *how = nil;
+    int64_t *els = CCO_IntArrayElements(w0, w1, (int64_t)desired.count, &how);
+    [log appendFormat:@"queueOrder w0=%lx w1=%lx %@\n",
+        (unsigned long)w0, (unsigned long)w1, how ?: @"no-match"];
+    if (!els) {
+        // Dump first words of several fields for diagnosis.
+        for (NSString *n in @[@"_queue", @"_shuffledQueue", @"_queueOrder", @"_currentIndex", @"_currentTrack"]) {
+            long off = [offsets[n] longValue];
+            uintptr_t a, b, c;
+            memcpy(&a, obj + off, 8); memcpy(&b, obj + off + 8, 8); memcpy(&c, obj + off + 16, 8);
+            [log appendFormat:@"%@ @+%ld: %016lx %016lx %016lx\n", n, off,
+                (unsigned long)a, (unsigned long)b, (unsigned long)c];
+        }
+        return [NSString stringWithFormat:@"队列数据校验没通过，没敢改。点复制日志发我：\n\n%@", log];
+    }
+    for (NSUInteger j = 0; j < desired.count; j++) els[j] = [desired[j] longLongValue];
+    NSUInteger newPos = [desired indexOfObject:@(oldCurrent)];
+    if (newPos != NSNotFound && offCurrent > 0) {
+        uintptr_t c0, c1;
+        memcpy(&c0, obj + offCurrent, 8); memcpy(&c1, obj + offCurrent + 8, 8);
+        [log appendFormat:@"currentIndex words %lx %lx -> newPos %lu\n",
+            (unsigned long)c0, (unsigned long)c1, (unsigned long)newPos];
+        if ((int64_t)c0 == oldCurrent) { int64_t v = (int64_t)newPos; memcpy((void *)(obj + offCurrent), &v, 8); }
+        else if ((int64_t)c1 == oldCurrent) { int64_t v = (int64_t)newPos; memcpy((void *)(obj + offCurrent + 8), &v, 8); }
+    }
+    [log appendString:@"APPLIED\n"];
+    return [NSString stringWithFormat:@"已按自定义顺序改写播放队列（%lu 首），切到下一首验证。\n\n%@", (unsigned long)desired.count, log];
 }
 
 #pragma mark - Drag-and-Drop Custom Order Editor
@@ -1250,7 +1323,7 @@ static NSString *CCO_ApplyInMemory(NSArray<NSDictionary *> *custom) {
     [full appendString:CCO_ContainerListing()];
     [full appendString:CCO_DataFilesSummary()];
     [full appendString:CCO_LoadedImagesSummary()];
-    [full appendString:CCO_HeapScanSummary()];
+    [full appendString:[NSString stringWithFormat:@"\n--- Captured PlayerService: %p ---\n", gPlayerService]];
     [full appendString:CCO_ViewTreeSummary()];
     NSString *text = full;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"运行时符号诊断"
@@ -1492,6 +1565,8 @@ static void CCO_Init(void) {
         return;
     }
     CCO_Log(@"Loaded CodaCustomOrder.dylib into CodaIOS");
+    BOOL rebound = CCO_RebindSwiftAllocObject();
+    CCO_Log(@"swift_allocObject rebind: %@", rebound ? @"OK" : @"FAILED");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         CCO_ProbeSwiftSymbols();
         [[CCOManager shared] installOnActiveWindow];
