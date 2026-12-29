@@ -867,7 +867,7 @@ static NSString *CCO_ApplyInMemory(NSArray<NSDictionary *> *custom) {
     if (!player) {
         return [NSString stringWithFormat:@"还没捕获到播放器实例。完全退出 Coda 重新打开，播放一首后再点完成。\n\n%@", log];
     }
-    const uint8_t *obj = (__bridge const uint8_t *)player;
+    const uint8_t *obj = (const uint8_t *)(__bridge void *)player;
     uintptr_t w0, w1;
     memcpy(&w0, obj + offQueueOrder, 8); memcpy(&w1, obj + offQueueOrder + 8, 8);
     NSString *how = nil;
