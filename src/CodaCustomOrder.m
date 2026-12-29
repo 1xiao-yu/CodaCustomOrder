@@ -17,6 +17,7 @@
 #import <objc/runtime.h>
 #import <unistd.h>
 #import <malloc/malloc.h>
+#import <mach/mach.h>
 
 static NSString *const kOrderStoreKeyPrefix = @"CodaCustomOrder.v1.playlist.";
 static NSString *const kPlaylistIndexKey    = @"CodaCustomOrder.v1.playlists";
