@@ -619,21 +619,23 @@ static unsigned int gRangeCount = 0;
 static unsigned int gRangeCap = 0;
 static void CCO_RangeRecorder(task_t task, void *context, unsigned type,
                               vm_range_t *ranges, unsigned count) {
+    // No allocation here: the zone is force-locked during enumeration.
     for (unsigned i = 0; i < count; i++) {
-        if (gRangeCount + 2 > gRangeCap) {
-            gRangeCap = gRangeCap ? gRangeCap * 2 : 4096;
-            gRanges = realloc(gRanges, gRangeCap * sizeof(vm_address_t));
-        }
+        if (gRangeCount + 2 > gRangeCap) return;
         gRanges[gRangeCount++] = ranges[i].address;
         gRanges[gRangeCount++] = ranges[i].size;
     }
 }
 void CCO_CollectRanges(malloc_zone_t *zone, vm_address_t **outRanges, unsigned int *outCount) {
-    gRanges = NULL; gRangeCount = 0; gRangeCap = 0;
-    if (zone->introspect && zone->introspect->enumerator) {
+    gRangeCap = 1 << 20;
+    gRanges = malloc(gRangeCap * sizeof(vm_address_t));
+    gRangeCount = 0;
+    if (gRanges && zone->introspect && zone->introspect->enumerator) {
+        if (zone->introspect->force_lock) zone->introspect->force_lock(zone);
         zone->introspect->enumerator(mach_task_self(), NULL,
             MALLOC_PTR_IN_USE_RANGE_TYPE, (vm_address_t)zone,
             NULL, CCO_RangeRecorder);
+        if (zone->introspect->force_unlock) zone->introspect->force_unlock(zone);
     }
     *outRanges = gRanges;
     *outCount = gRangeCount;
