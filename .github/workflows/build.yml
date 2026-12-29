@@ -7,7 +7,11 @@ on:
 
 jobs:
   build-dylib:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-14, macos-26]
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - name: Checkout repository
@@ -48,5 +52,5 @@ jobs:
       - name: Upload CodaCustomOrder.dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CodaCustomOrder-dylib
+          name: CodaCustomOrder-dylib-${{ matrix.runner }}
           path: build/CodaCustomOrder.dylib
