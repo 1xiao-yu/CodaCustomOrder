@@ -706,6 +706,126 @@ static NSString *CCO_HeapScanSummary(void) {
     return out;
 }
 
+
+// ---- In-memory queue reorder ----
+static BOOL CCO_PtrOK(const void *ptr, size_t need) {
+    uintptr_t v = (uintptr_t)ptr;
+    if (v < 0x100000000ULL || (v & 7)) return NO;
+    if (!malloc_zone_from_ptr(ptr)) return NO;
+    return malloc_size(ptr) >= need;
+}
+// Swift Array buffer: isa, refcounts, count(+16), capacity(+24), elements(+32)
+static int64_t *CCO_IntArrayElements(uintptr_t fieldWord0, uintptr_t fieldWord1,
+                                     int64_t wantCount, NSString **how) {
+    uintptr_t words[2] = {fieldWord0, fieldWord1};
+    for (int i = 0; i < 2; i++) {
+        const uint8_t *buf = (const uint8_t *)words[i];
+        if (!CCO_PtrOK(buf, 32)) continue;
+        int64_t count, cap;
+        memcpy(&count, buf + 16, 8); memcpy(&cap, buf + 24, 8);
+        if (count != wantCount || cap < count || cap > count * 4 + 64) continue;
+        if (!CCO_PtrOK(buf, 32 + (size_t)count * 8)) continue;
+        int64_t *els = (int64_t *)(buf + 32);
+        NSMutableIndexSet *seen = [NSMutableIndexSet indexSet];
+        BOOL ok = YES;
+        for (int64_t j = 0; j < count; j++) {
+            if (els[j] < 0 || els[j] >= count || [seen containsIndex:(NSUInteger)els[j]]) { ok = NO; break; }
+            [seen addIndex:(NSUInteger)els[j]];
+        }
+        if (ok) { *how = [NSString stringWithFormat:@"word%d buf=%p count=%lld cap=%lld", i, buf, count, cap]; return els; }
+    }
+    return NULL;
+}
+
+static NSString *CCO_ApplyInMemory(NSArray<NSDictionary *> *custom) {
+    NSMutableString *log = [NSMutableString string];
+    // Original queue order from player-state.json
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/Coda/player-state.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSDictionary *session = [root[@"session"] isKindOfClass:NSDictionary.class] ? root[@"session"] : nil;
+    NSArray *tracks = [session[@"tracks"] isKindOfClass:NSArray.class] ? session[@"tracks"] : nil;
+    if (!tracks.count) return @"player-state 里没有播放队列。先在歌单里点一首播放，再回来点完成。";
+    NSMutableDictionary<NSString *, NSNumber *> *indexByKey = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < tracks.count; i++) {
+        NSDictionary *t = tracks[i];
+        NSString *title = t[@"name"] ?: @"";
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSDictionary *a in (NSArray *)(t[@"ar"] ?: @[])) if (a[@"name"]) [names addObject:a[@"name"]];
+        NSString *artist = names.count ? [names componentsJoinedByString:@", "] : (t[@"platformSong"][@"artists"] ?: @"");
+        indexByKey[[NSString stringWithFormat:@"%@|%@", title, artist]] = @(i);
+    }
+    if (custom.count != tracks.count) {
+        return [NSString stringWithFormat:@"数量对不上：自定义 %lu 首，当前队列 %lu 首。先在歌单里点一首播放（队列=整个歌单），再点完成。",
+            (unsigned long)custom.count, (unsigned long)tracks.count];
+    }
+    NSMutableArray<NSNumber *> *desired = [NSMutableArray array];
+    for (NSDictionary *t in custom) {
+        NSNumber *idx = indexByKey[[NSString stringWithFormat:@"%@|%@", t[@"title"] ?: @"", t[@"artist"] ?: @""]];
+        if (!idx) return [NSString stringWithFormat:@"队列里找不到：%@ - %@", t[@"title"], t[@"artist"]];
+        [desired addObject:idx];
+    }
+    int64_t oldCurrent = [session[@"currentIndex"] longLongValue];
+    [log appendFormat:@"desired first5=%@ oldCurrent=%lld\n",
+        [desired subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)5, desired.count))], oldCurrent];
+
+    Class cls = NSClassFromString(@"CodaCore.PlayerService");
+    if (!cls) return @"找不到 PlayerService 类";
+    NSMutableDictionary<NSString *, NSNumber *> *offsets = [NSMutableDictionary dictionary];
+    unsigned int ic = 0; Ivar *ivars = class_copyIvarList(cls, &ic);
+    for (unsigned int i = 0; i < ic; i++)
+        offsets[[NSString stringWithUTF8String:ivar_getName(ivars[i])]] = @(ivar_getOffset(ivars[i]));
+    if (ivars) free(ivars);
+    long offQueueOrder = [offsets[@"_queueOrder"] longValue];
+    long offCurrent = [offsets[@"_currentIndex"] longValue];
+    [log appendFormat:@"offsets queueOrder=%ld currentIndex=%ld instanceSize=%zu\n",
+        offQueueOrder, offCurrent, class_getInstanceSize(cls)];
+
+    vm_address_t *zones = NULL; unsigned int zoneCount = 0;
+    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &zoneCount) != KERN_SUCCESS)
+        return @"malloc_get_all_zones 失败";
+    int candidates = 0;
+    for (unsigned int z = 0; z < zoneCount; z++) {
+        malloc_zone_t *zone = (malloc_zone_t *)zones[z];
+        if (!zone || !zone->introspect || !zone->introspect->enumerator) continue;
+        vm_address_t *ranges = NULL; unsigned int rangeCount = 0;
+        CCO_CollectRanges(zone, &ranges, &rangeCount);
+        for (unsigned int r = 0; r + 1 < rangeCount; r += 2) {
+            vm_address_t addr = ranges[r]; size_t size = (size_t)ranges[r + 1];
+            if (size < class_getInstanceSize(cls) || size > 1024 * 1024) continue;
+            if (*(uintptr_t *)addr != (uintptr_t)cls) continue;
+            candidates++;
+            const uint8_t *obj = (const uint8_t *)addr;
+            uintptr_t w0, w1;
+            memcpy(&w0, obj + offQueueOrder, 8); memcpy(&w1, obj + offQueueOrder + 8, 8);
+            NSString *how = nil;
+            int64_t *els = CCO_IntArrayElements(w0, w1, (int64_t)desired.count, &how);
+            [log appendFormat:@"candidate %d at %p size %zu queueOrder w0=%lx w1=%lx %@\n",
+                candidates, obj, size, (unsigned long)w0, (unsigned long)w1, how ?: @"no-match"];
+            if (!els) continue;
+            // Validated: rewrite queue order in place.
+            for (NSUInteger j = 0; j < desired.count; j++) els[j] = [desired[j] longLongValue];
+            // Remap currentIndex to the position of the old current track.
+            NSUInteger newPos = [desired indexOfObject:@(oldCurrent)];
+            if (newPos != NSNotFound && offCurrent > 0) {
+                uintptr_t c0, c1;
+                memcpy(&c0, obj + offCurrent, 8); memcpy(&c1, obj + offCurrent + 8, 8);
+                [log appendFormat:@"currentIndex words %lx %lx -> newPos %lu\n",
+                    (unsigned long)c0, (unsigned long)c1, (unsigned long)newPos];
+                if ((int64_t)c0 == oldCurrent) { int64_t v = (int64_t)newPos; memcpy((void *)(obj + offCurrent), &v, 8); }
+                else if ((int64_t)c1 == oldCurrent) { int64_t v = (int64_t)newPos; memcpy((void *)(obj + offCurrent + 8), &v, 8); }
+            }
+            if (ranges) free(ranges);
+            [log appendString:@"APPLIED\n"];
+            return [NSString stringWithFormat:@"已按自定义顺序改写播放队列（%lu 首），切到下一首验证。\n\n%@", (unsigned long)desired.count, log];
+        }
+        if (ranges) free(ranges);
+    }
+    [log appendFormat:@"candidates=%d, none validated\n", candidates];
+    return [NSString stringWithFormat:@"没找到可改写的队列（候选 %d 个）。把下面日志复制发我：\n\n%@", candidates, log];
+}
+
 #pragma mark - Drag-and-Drop Custom Order Editor
 
 @interface CCOEditorViewController : UITableViewController
@@ -760,19 +880,17 @@ static NSString *CCO_HeapScanSummary(void) {
 
 - (void)didTapDone {
     [self saveCurrentOrder];
-    NSString *result = [self applyOrderToPlayerState];
+    NSString *result = CCO_ApplyInMemory(self.tracks);
     UIAlertController *alert =
         [UIAlertController alertControllerWithTitle:@"顺序已保存"
                                             message:result
                                      preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"立即重启 Coda 生效"
-                                               style:UIAlertActionStyleDestructive
+    [alert addAction:[UIAlertAction actionWithTitle:@"复制日志"
+                                               style:UIAlertActionStyleDefault
                                              handler:^(UIAlertAction * _Nonnull action) {
-        // Exit immediately so Coda cannot overwrite player-state.json
-        // with its in-memory (old) queue on background/termination.
-        _exit(0);
+        [UIPasteboard generalPasteboard].string = result;
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
                                                style:UIAlertActionStyleCancel
                                              handler:^(UIAlertAction * _Nonnull action) {
         UIViewController *nav = self.navigationController;
