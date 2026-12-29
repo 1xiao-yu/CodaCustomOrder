@@ -16,6 +16,7 @@
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <unistd.h>
+#import <malloc/malloc.h>
 
 static NSString *const kOrderStoreKeyPrefix = @"CodaCustomOrder.v1.playlist.";
 static NSString *const kPlaylistIndexKey    = @"CodaCustomOrder.v1.playlists";
@@ -610,6 +611,97 @@ static NSString *CCO_MethodDumpSummary(void) {
     return out;
 }
 
+
+// Collect malloc ranges of a zone via its introspect enumerator.
+static vm_address_t *gRanges = NULL;
+static unsigned int gRangeCount = 0;
+static unsigned int gRangeCap = 0;
+static void CCO_RangeRecorder(task_t task, void *context, unsigned type,
+                              vm_range_t *ranges, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        if (gRangeCount + 2 > gRangeCap) {
+            gRangeCap = gRangeCap ? gRangeCap * 2 : 4096;
+            gRanges = realloc(gRanges, gRangeCap * sizeof(vm_address_t));
+        }
+        gRanges[gRangeCount++] = ranges[i].address;
+        gRanges[gRangeCount++] = ranges[i].size;
+    }
+}
+void CCO_CollectRanges(malloc_zone_t *zone, vm_address_t **outRanges, unsigned int *outCount) {
+    gRanges = NULL; gRangeCount = 0; gRangeCap = 0;
+    if (zone->introspect && zone->introspect->enumerator) {
+        zone->introspect->enumerator(mach_task_self(), NULL,
+            MALLOC_PTR_IN_USE_RANGE_TYPE, (vm_address_t)zone,
+            NULL, CCO_RangeRecorder);
+    }
+    *outRanges = gRanges;
+    *outCount = gRangeCount;
+}
+
+static NSString *CCO_HeapScanSummary(void) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n--- Heap scan PlayerService instances ---\n"];
+    Class cls = NSClassFromString(@"CodaCore.PlayerService");
+    if (!cls) { [out appendString:@"class not found\n"]; return out; }
+    // ivar offsets of interest
+    NSArray<NSString *> *want = @[@"_queue", @"_shuffledQueue", @"_currentIndex",
+        @"_currentTrack", @"_queueOrder", @"_shuffleEnabled", @"_repeatMode"];
+    NSMutableDictionary<NSString *, NSNumber *> *offsets = [NSMutableDictionary dictionary];
+    unsigned int ic = 0;
+    Ivar *ivars = class_copyIvarList(cls, &ic);
+    for (unsigned int i = 0; i < ic; i++) {
+        NSString *n = [NSString stringWithUTF8String:ivar_getName(ivars[i])];
+        if ([want containsObject:n]) offsets[n] = @(ivar_getOffset(ivars[i]));
+    }
+    if (ivars) free(ivars);
+    [out appendFormat:@"offsets: %@\n", offsets];
+    [out appendFormat:@"instanceSize: %zu\n", class_getInstanceSize(cls)];
+
+    vm_address_t *zones = NULL;
+    unsigned int zoneCount = 0;
+    kern_return_t kr = malloc_get_all_zones(mach_task_self(), NULL, &zones, &zoneCount);
+    if (kr != KERN_SUCCESS) { [out appendFormat:@"malloc_get_all_zones failed %d\n", kr]; return out; }
+    int found = 0;
+    for (unsigned int z = 0; z < zoneCount && found < 5; z++) {
+        malloc_zone_t *zone = (malloc_zone_t *)zones[z];
+        if (!zone || !zone->introspect || !zone->introspect->enumerator) continue;
+        // Use range enumerator via introspect->force_lock etc. Simpler: use
+        // malloc_zone_statistics is insufficient; use enumerator callback.
+        // We'll collect ranges through a block-free C callback using globals.
+        extern void CCO_CollectRanges(malloc_zone_t *, vm_address_t *, unsigned int *);
+        vm_address_t *ranges = NULL; unsigned int rangeCount = 0;
+        CCO_CollectRanges(zone, &ranges, &rangeCount);
+        for (unsigned int r = 0; r < rangeCount && found < 5; r += 2) {
+            vm_address_t addr = ranges[r];
+            size_t size = (size_t)ranges[r + 1];
+            if (size < 64 || size > 64 * 1024 * 1024) continue;
+            const uintptr_t *words = (const uintptr_t *)addr;
+            size_t nwords = size / sizeof(uintptr_t);
+            for (size_t w = 0; w < nwords && found < 5; w++) {
+                if (words[w] == (uintptr_t)cls) {
+                    // candidate object start at &words[w]
+                    const uint8_t *obj = (const uint8_t *)&words[w];
+                    found++;
+                    [out appendFormat:@"\ncandidate %d at %p (zone range size %zu)\n",
+                        found, obj, size];
+                    for (NSString *n in want) {
+                        NSNumber *off = offsets[n];
+                        if (!off) continue;
+                        const uint8_t *field = obj + off.longValue;
+                        uintptr_t v0, v1, v2;
+                        memcpy(&v0, field, 8); memcpy(&v1, field + 8, 8); memcpy(&v2, field + 16, 8);
+                        [out appendFormat:@"%@ @+%ld: %016lx %016lx %016lx\n",
+                            n, (long)off.longValue, (unsigned long)v0,
+                            (unsigned long)v1, (unsigned long)v2];
+                    }
+                }
+            }
+        }
+        if (ranges) free(ranges);
+    }
+    [out appendFormat:@"\nfound %d candidates\n", found];
+    return out;
+}
+
 #pragma mark - Drag-and-Drop Custom Order Editor
 
 @interface CCOEditorViewController : UITableViewController
@@ -1036,7 +1128,7 @@ static NSString *CCO_MethodDumpSummary(void) {
     [full appendString:CCO_ContainerListing()];
     [full appendString:CCO_DataFilesSummary()];
     [full appendString:CCO_LoadedImagesSummary()];
-    [full appendString:CCO_MethodDumpSummary()];
+    [full appendString:CCO_HeapScanSummary()];
     [full appendString:CCO_ViewTreeSummary()];
     NSString *text = full;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"运行时符号诊断"
