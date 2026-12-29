@@ -612,12 +612,22 @@ static NSString *CCO_ViewTreeSummary(void) {
 
 - (void)didTapDone {
     [self saveCurrentOrder];
-    UIViewController *nav = self.navigationController;
-    if (nav.presentingViewController) {
-        [nav dismissViewControllerAnimated:YES completion:nil];
-    } else if (self.presentingViewController) {
-        [self dismissViewControllerAnimated:YES completion:nil];
-    }
+    NSString *result = [self applyOrderToPlayerState];
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"顺序已保存"
+                                            message:result
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction * _Nonnull action) {
+        UIViewController *nav = self.navigationController;
+        if (nav.presentingViewController) {
+            [nav dismissViewControllerAnimated:YES completion:nil];
+        } else if (self.presentingViewController) {
+            [self dismissViewControllerAnimated:YES completion:nil];
+        }
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)didTapAddMenu {
@@ -685,6 +695,93 @@ static NSString *CCO_ViewTreeSummary(void) {
             }];
         });
     }];
+}
+
+- (NSString *)applyOrderToPlayerState {
+    // Write the custom order back into Coda's persisted playback queue
+    // (Application Support/Coda/player-state.json session.tracks/queue).
+    // Coda keeps the queue in memory while running, so this takes effect
+    // after Coda is force-quit and relaunched.
+    NSString *path = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,
+                                                           NSUserDomainMask, YES).firstObject
+                      stringByAppendingPathComponent:@"Coda/player-state.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id rootObj = data ? [NSJSONSerialization JSONObjectWithData:data
+                                                        options:NSJSONReadingMutableContainers
+                                                          error:nil] : nil;
+    if (![rootObj isKindOfClass:[NSMutableDictionary class]]) return @"读不到 player-state.json";
+    NSMutableDictionary *root = rootObj;
+    id sessionObj = root[@"session"];
+    if (![sessionObj isKindOfClass:[NSMutableDictionary class]]) return @"player-state 里没有 session";
+    NSMutableDictionary *session = sessionObj;
+    NSArray *oldTracks = [session[@"tracks"] isKindOfClass:[NSArray class]] ? session[@"tracks"] : nil;
+    if (oldTracks.count == 0) return @"播放队列为空，先播放目标歌单";
+
+    // Index queue tracks by title|artist.
+    NSMutableDictionary<NSString *, NSMutableArray *> *byKey = [NSMutableDictionary dictionary];
+    for (id item in oldTracks) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *title = [item[@"name"] isKindOfClass:[NSString class]] ? item[@"name"] : @"";
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        if ([item[@"ar"] isKindOfClass:[NSArray class]]) {
+            for (id a in item[@"ar"]) {
+                if ([a isKindOfClass:[NSDictionary class]] &&
+                    [a[@"name"] isKindOfClass:[NSString class]]) [names addObject:a[@"name"]];
+            }
+        }
+        NSString *artist = [names componentsJoinedByString:@", "];
+        if (artist.length == 0 &&
+            [item[@"platformSong"] isKindOfClass:[NSDictionary class]] &&
+            [item[@"platformSong"][@"artists"] isKindOfClass:[NSString class]]) {
+            artist = item[@"platformSong"][@"artists"];
+        }
+        NSString *key = [NSString stringWithFormat:@"%@|%@", title, artist ?: @""];
+        if (!byKey[key]) byKey[key] = [NSMutableArray array];
+        [byKey[key] addObject:item];
+    }
+
+    NSInteger oldIndex = [session[@"currentIndex"] respondsToSelector:@selector(integerValue)]
+        ? [session[@"currentIndex"] integerValue] : -1;
+    id currentItem = (oldIndex >= 0 && oldIndex < (NSInteger)oldTracks.count)
+        ? oldTracks[oldIndex] : nil;
+
+    NSMutableArray *newTracks = [NSMutableArray array];
+    NSMutableSet *used = [NSMutableSet set];
+    for (NSDictionary *t in self.tracks) {
+        NSString *key = [NSString stringWithFormat:@"%@|%@",
+                         t[@"title"] ?: @"", t[@"artist"] ?: @""];
+        for (id item in byKey[key] ?: @[]) {
+            if (![used containsObject:item]) {
+                [used addObject:item];
+                [newTracks addObject:item];
+                break;
+            }
+        }
+    }
+    // Keep any queue tracks not in the custom list at the end.
+    for (id item in oldTracks) {
+        if (![used containsObject:item]) [newTracks addObject:item];
+    }
+    if (newTracks.count == 0) return @"没有匹配到队列歌曲";
+
+    NSMutableArray<NSNumber *> *indices = [NSMutableArray array];
+    for (NSUInteger i = 0; i < newTracks.count; i++) [indices addObject:@(i)];
+    session[@"tracks"] = newTracks;
+    session[@"queue"] = indices;
+    session[@"orderedQueue"] = indices;
+    session[@"shuffled"] = @0;
+    NSUInteger newIndex = currentItem ? [newTracks indexOfObject:currentItem] : NSNotFound;
+    if (newIndex != NSNotFound) {
+        session[@"currentIndex"] = @(newIndex);
+        session[@"currentTrack"] = @(newIndex);
+    }
+    NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    if (!out || ![out writeToFile:path atomically:YES]) return @"写入 player-state.json 失败";
+    CCO_Log(@"Applied custom order to player-state: %lu tracks, current %lu",
+            (unsigned long)newTracks.count,
+            (unsigned long)(newIndex == NSNotFound ? 0 : newIndex));
+    return [NSString stringWithFormat:@"已按自定义顺序写入播放队列（%lu 首）。\n请上滑杀掉 Coda 再重新打开，播放顺序即按新顺序。",
+            (unsigned long)newTracks.count];
 }
 
 - (void)importFromPlayerState {
