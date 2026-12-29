@@ -667,7 +667,7 @@ static NSString *CCO_HeapScanSummary(void) {
         // Use range enumerator via introspect->force_lock etc. Simpler: use
         // malloc_zone_statistics is insufficient; use enumerator callback.
         // We'll collect ranges through a block-free C callback using globals.
-        extern void CCO_CollectRanges(malloc_zone_t *, vm_address_t *, unsigned int *);
+        extern void CCO_CollectRanges(malloc_zone_t *, vm_address_t **, unsigned int *);
         vm_address_t *ranges = NULL; unsigned int rangeCount = 0;
         CCO_CollectRanges(zone, &ranges, &rangeCount);
         for (unsigned int r = 0; r < rangeCount && found < 5; r += 2) {
