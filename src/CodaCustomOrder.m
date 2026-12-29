@@ -616,10 +616,10 @@ static NSString *CCO_ViewTreeSummary(void) {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"添加歌曲"
                                                                    message:nil
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"扫描当前页面可见歌曲"
+    [sheet addAction:[UIAlertAction actionWithTitle:@"从 Coda 播放队列导入歌单"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
-        [self scanCurrentPage];
+        [self importFromPlayerState];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"手动添加歌曲"
                                               style:UIAlertActionStyleDefault
@@ -677,6 +677,76 @@ static NSString *CCO_ViewTreeSummary(void) {
             }];
         });
     }];
+}
+
+- (void)importFromPlayerState {
+    // Coda's SwiftUI playlist rows expose no readable text, but the current
+    // playback queue is persisted in Application Support/Coda/player-state.json
+    // as session.tracks (name + ar[].name). Import from there instead.
+    NSString *path = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,
+                                                           NSUserDomainMask, YES).firstObject
+                      stringByAppendingPathComponent:@"Coda/player-state.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSArray *queue = nil;
+    if ([root isKindOfClass:[NSDictionary class]]) {
+        id session = root[@"session"];
+        if ([session isKindOfClass:[NSDictionary class]] &&
+            [session[@"tracks"] isKindOfClass:[NSArray class]]) {
+            queue = session[@"tracks"];
+        }
+    }
+    NSUInteger added = 0;
+    NSMutableSet<NSString *> *existing = [NSMutableSet set];
+    for (NSDictionary *t in self.tracks) {
+        [existing addObject:[NSString stringWithFormat:@"%@|%@",
+                             t[@"title"] ?: @"", t[@"artist"] ?: @""]];
+    }
+    for (id item in queue ?: @[]) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *title = [item[@"name"] isKindOfClass:[NSString class]] ? item[@"name"] : nil;
+        if (title.length == 0) continue;
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        if ([item[@"ar"] isKindOfClass:[NSArray class]]) {
+            for (id a in item[@"ar"]) {
+                if ([a isKindOfClass:[NSDictionary class]] &&
+                    [a[@"name"] isKindOfClass:[NSString class]]) {
+                    [names addObject:a[@"name"]];
+                }
+            }
+        }
+        NSString *artist = [names componentsJoinedByString:@", "];
+        if (artist.length == 0 &&
+            [item[@"platformSong"] isKindOfClass:[NSDictionary class]] &&
+            [item[@"platformSong"][@"artists"] isKindOfClass:[NSString class]]) {
+            artist = item[@"platformSong"][@"artists"];
+        }
+        NSString *key = [NSString stringWithFormat:@"%@|%@", title, artist ?: @""];
+        if ([existing containsObject:key]) continue;
+        [existing addObject:key];
+        [self.tracks addObject:[@{
+            @"id": [[NSUUID UUID] UUIDString],
+            @"title": title,
+            @"artist": artist ?: @""
+        } mutableCopy]];
+        added++;
+    }
+    [self saveCurrentOrder];
+    [self.tableView reloadData];
+    CCO_Log(@"Imported from player-state: queue %lu, added %lu",
+            (unsigned long)(queue.count), (unsigned long)added);
+    NSString *msg = queue.count > 0
+        ? [NSString stringWithFormat:@"播放队列共 %lu 首，新增导入 %lu 首（已自动去重）。\n提示：先在 Coda 里播放目标歌单，再回来导入。",
+           (unsigned long)queue.count, (unsigned long)added]
+        : @"没读到播放队列。先在 Coda 里播放目标歌单任意一首，再回来导入。";
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"导入完成"
+                                            message:msg
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                               style:UIAlertActionStyleDefault
+                                             handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)promptManualAdd {
