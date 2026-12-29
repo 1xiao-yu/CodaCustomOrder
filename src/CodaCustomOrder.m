@@ -15,6 +15,7 @@
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+#import <unistd.h>
 
 static NSString *const kOrderStoreKeyPrefix = @"CodaCustomOrder.v1.playlist.";
 static NSString *const kPlaylistIndexKey    = @"CodaCustomOrder.v1.playlists";
@@ -617,8 +618,15 @@ static NSString *CCO_ViewTreeSummary(void) {
         [UIAlertController alertControllerWithTitle:@"顺序已保存"
                                             message:result
                                      preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好"
-                                               style:UIAlertActionStyleDefault
+    [alert addAction:[UIAlertAction actionWithTitle:@"立即重启 Coda 生效"
+                                               style:UIAlertActionStyleDestructive
+                                             handler:^(UIAlertAction * _Nonnull action) {
+        // Exit immediately so Coda cannot overwrite player-state.json
+        // with its in-memory (old) queue on background/termination.
+        _exit(0);
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
+                                               style:UIAlertActionStyleCancel
                                              handler:^(UIAlertAction * _Nonnull action) {
         UIViewController *nav = self.navigationController;
         if (nav.presentingViewController) {
@@ -780,7 +788,7 @@ static NSString *CCO_ViewTreeSummary(void) {
     CCO_Log(@"Applied custom order to player-state: %lu tracks, current %lu",
             (unsigned long)newTracks.count,
             (unsigned long)(newIndex == NSNotFound ? 0 : newIndex));
-    return [NSString stringWithFormat:@"已按自定义顺序写入播放队列（%lu 首）。\n请上滑杀掉 Coda 再重新打开，播放顺序即按新顺序。",
+    return [NSString stringWithFormat:@"已按自定义顺序写入播放队列（%lu 首）。\n点「立即重启 Coda 生效」，重新打开后播放顺序即按新顺序。（手动上滑杀掉会被 Coda 覆盖回去，不要那样）",
             (unsigned long)newTracks.count];
 }
 
