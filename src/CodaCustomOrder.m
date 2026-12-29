@@ -559,6 +559,26 @@ static NSString *CCO_ViewTreeSummary(void) {
 }
 
 
+static NSString *CCO_ClassDumpSummary(void) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n--- ObjC classes (Coda/Player/Queue/Playlist) ---\n"];
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    int shown = 0;
+    for (unsigned int i = 0; i < count && shown < 400; i++) {
+        const char *name = class_getName(classes[i]);
+        if (!name) continue;
+        NSString *n = [NSString stringWithUTF8String:name];
+        if ([n containsString:@"Coda"] || [n containsString:@"Player"] ||
+            [n containsString:@"Queue"] || [n containsString:@"Playlist"]) {
+            [out appendFormat:@"%@\n", n];
+            shown++;
+        }
+    }
+    if (classes) free(classes);
+    [out appendFormat:@"(shown %d)\n", shown];
+    return out;
+}
+
 #pragma mark - Drag-and-Drop Custom Order Editor
 
 @interface CCOEditorViewController : UITableViewController
@@ -985,6 +1005,7 @@ static NSString *CCO_ViewTreeSummary(void) {
     [full appendString:CCO_ContainerListing()];
     [full appendString:CCO_DataFilesSummary()];
     [full appendString:CCO_LoadedImagesSummary()];
+    [full appendString:CCO_ClassDumpSummary()];
     [full appendString:CCO_ViewTreeSummary()];
     NSString *text = full;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"运行时符号诊断"
