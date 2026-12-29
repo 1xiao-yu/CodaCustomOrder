@@ -675,8 +675,9 @@ static NSString *CCO_HeapScanSummary(void) {
             vm_address_t addr = ranges[r];
             size_t size = (size_t)ranges[r + 1];
             if (size < 64 || size > 64 * 1024 * 1024) continue;
+            if (size < class_getInstanceSize(cls)) continue;
             const uintptr_t *words = (const uintptr_t *)addr;
-            size_t nwords = size / sizeof(uintptr_t);
+            size_t nwords = 1;
             for (size_t w = 0; w < nwords && found < 5; w++) {
                 if (words[w] == (uintptr_t)cls) {
                     // candidate object start at &words[w]
