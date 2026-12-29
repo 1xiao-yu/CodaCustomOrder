@@ -579,6 +579,37 @@ static NSString *CCO_ClassDumpSummary(void) {
     return out;
 }
 
+static NSString *CCO_MethodDumpSummary(void) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n--- Methods/ivars of key classes ---\n"];
+    NSArray<NSString *> *names = @[@"CodaCore.PlayerService", @"CodaCore.CodaPlayback",
+        @"CodaCore.AudioPlaybackEngine", @"CodaCore.PlaylistContent",
+        @"CodaCore.PlayerQueueEntries", @"CodaCore.NowPlayingManager"];
+    for (NSString *name in names) {
+        Class cls = NSClassFromString(name);
+        [out appendFormat:@"\n== %@ ==\n", name];
+        if (!cls) { [out appendString:@"(not found)\n"]; continue; }
+        unsigned int mc = 0;
+        Method *methods = class_copyMethodList(cls, &mc);
+        for (unsigned int i = 0; i < mc; i++) {
+            [out appendFormat:@"- %s\n", sel_getName(method_getName(methods[i]))];
+        }
+        if (methods) free(methods);
+        unsigned int cc = 0;
+        Method *cmethods = class_copyMethodList(object_getClass(cls), &cc);
+        for (unsigned int i = 0; i < cc; i++) {
+            [out appendFormat:@"+ %s\n", sel_getName(method_getName(cmethods[i]))];
+        }
+        if (cmethods) free(cmethods);
+        unsigned int ic = 0;
+        Ivar *ivars = class_copyIvarList(cls, &ic);
+        for (unsigned int i = 0; i < ic; i++) {
+            [out appendFormat:@"ivar %s : %s\n", ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i])];
+        }
+        if (ivars) free(ivars);
+    }
+    return out;
+}
+
 #pragma mark - Drag-and-Drop Custom Order Editor
 
 @interface CCOEditorViewController : UITableViewController
@@ -1005,7 +1036,7 @@ static NSString *CCO_ClassDumpSummary(void) {
     [full appendString:CCO_ContainerListing()];
     [full appendString:CCO_DataFilesSummary()];
     [full appendString:CCO_LoadedImagesSummary()];
-    [full appendString:CCO_ClassDumpSummary()];
+    [full appendString:CCO_MethodDumpSummary()];
     [full appendString:CCO_ViewTreeSummary()];
     NSString *text = full;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"运行时符号诊断"
